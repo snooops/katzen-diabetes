@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Katzen Diabetes Tracker</title>
+    <style>
+        :root { --primary: #4CAF50; --bg: #f4f4f9; --text: #333; --box: #fff; --danger: #f44336; --edit: #ff9800; }
+        @media (prefers-color-scheme: dark) {
+            :root { --primary: #81c784; --bg: #121212; --text: #f4f4f9; --box: #1e1e1e; --danger: #e57373; --edit: #ffb74d; }
+        }
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); margin: 0; padding: 20px; }
+        .card { background: var(--box); padding: 20px; border-radius: 12px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); margin-bottom: 20px; }
+        label { display: block; margin-top: 15px; font-weight: bold; }
+        input, select { width: 100%; padding: 15px; margin-top: 5px; border: 1px solid #ccc; border-radius: 8px; font-size: 16px; background: var(--bg); color: var(--text); box-sizing: border-box; }
+        button { width: 100%; padding: 15px; margin-top: 20px; background: var(--primary); color: #000; font-size: 18px; font-weight: bold; border: none; border-radius: 8px; cursor: pointer; }
+        .export-btn { background: #25D366; color: white; }
+        #unexported-list { font-size: 14px; white-space: pre-wrap; background: var(--bg); padding: 10px; border-radius: 8px; }
+        
+        /* Historien-Listen Styling */
+        .history-item { border-bottom: 1px solid #ccc; padding: 15px 0; }
+        .history-item:last-child { border-bottom: none; }
+        .history-details { margin-bottom: 10px; font-size: 15px; }
+        .history-actions { display: flex; gap: 10px; }
+        .btn-small { padding: 10px; font-size: 14px; margin-top: 0; color: #fff; }
+        .btn-edit { background: var(--edit); color: #000; }
+        .btn-delete { background: var(--danger); }
+        .cancel-edit-btn { background: #9e9e9e; display: none; }
+    </style>
+</head>
+<body>
+
+    <div class="card" id="formCard">
+        <h2 id="formTitle">Neuer Eintrag</h2>
+        <form id="trackerForm">
+            <label>Datum & Uhrzeit</label>
+            <input type="datetime-local" id="timestamp" required>
+
+            <label>Art der Messung</label>
+            <select id="measure_type">
+                <option value="Pre (vor der ersten spritze)">Pre-Morgens (vor der 1. Spritze)</option>
+                <option value="+4 (nach 4 stunden)">+4 Stunden</option>
+                <option value="+6 (nach 6 stunden)">+6 Stunden</option>
+                <option value="+8 (nach 8 stunden)">+8 Stunden</option>
+                <option value="Pre (vor der zweiten spritze)">Pre-Abends (vor der 2. Spritze)</option>
+                <option value="Sonstiges">Sonstiges</option>
+            </select>
+
+            <label>Blutzucker (mg/dl)</label>
+            <input type="number" id="blood_sugar" inputmode="decimal" step="any" placeholder="z.B. 238">
+
+            <label>Insulin (IE)</label>
+            <input type="number" id="insulin" inputmode="decimal" step="any" placeholder="z.B. 0.45">
+
+            <button type="submit" id="submitBtn">Speichern</button>
+            <button type="button" class="cancel-edit-btn" id="cancelEditBtn" onclick="cancelEdit()">Abbrechen</button>
+        </form>
+    </div>
+
+    <div class="card">
+        <h2>WhatsApp Export</h2>
+        <p>Folgende Tage wurden noch nicht exportiert:</p>
+        <div id="unexported-list">Lade Daten...</div>
+        <button id="exportBtn" class="export-btn" style="display:none;" onclick="exportToWhatsApp()">In WhatsApp öffnen & Markieren</button>
+    </div>
+
+    <div class="card">
+        <h2>Historie (Letzte Einträge)</h2>
+        <div id="history-list">Lade Historie...</div>
+    </div>
+
+    <script>
+        const API_URL = '/api';
+        let unexportedIds = [];
+        let exportTextData = "";
+        let editModeId = null; // Speichert die ID, falls wir bearbeiten
+
+        // Setze Standardzeit und wähle Dropdown intelligent aus
+        function setDefaults() {
+            const now = new Date();
+            now.setMinutes(now.getMinutes() - now.getTimezoneOffset());
+            document.getElementById('timestamp').value = now.toISOString().slice(0,16);
+
+            const hour = new Date().getHours();
+            const typeSelect = document.getElementById('measure_type');
+            if (hour >= 6 && hour <= 9) typeSelect.selectedIndex = 0;
+            else if (hour >= 10 && hour <= 12) typeSelect.selectedIndex = 1;
+            else if (hour >= 12 && hour <= 14) typeSelect.selectedIndex = 2;
+            else if (hour >= 14 && hour <= 16) typeSelect.selectedIndex = 3;
+            else if (hour >= 18 && hour <= 21) typeSelect.selectedIndex = 4;
+            else typeSelect.selectedIndex = 5;
+        }
+
+        // Letztes Insulin laden
+        async function loadLastInsulin() {
+            const res = await fetch(`${API_URL}/last-insulin`);
+            const data = await res.json();
+            if(data.insulin) document.getElementById('insulin').value = data.insulin;
+        }
+
+        // Unexportierte Daten laden
+        async function loadUnexported() {
+            const res = await fetch(`${API_URL}/unexported`);
+            const data = await res.json();
+            
+            const listDiv = document.getElementById('unexported-list');
+            const exportBtn = document.getElementById('exportBtn');
+            unexportedIds = data.map(d => d.id);
+
+            if (data.length === 0) {
+                listDiv.innerText = "Alles aktuell. Keine Daten zum Exportieren.";
+                exportBtn.style.display = "none";
+                return;
+            }
+
+            const grouped = {};
+            data.forEach(row => {
+                const dateObj = new Date(row.timestamp);
+                const dateStr = dateObj.toLocaleDateString('de-DE');
+                if (!grouped[dateStr]) grouped[dateStr] = [];
+                grouped[dateStr].push(row);
+            });
+
+            let text = "";
+            for (const [date, records] of Object.entries(grouped)) {
+                text += `${date}:\n`;
+                records.forEach(r => {
+                    if (r.blood_sugar) text += `${r.measure_type} ${r.blood_sugar}\n`;
+                    if (r.insulin) text += `${r.insulin.replace('.', ',')} IE\n`;
+                });
+                text += "\n";
+            }
+
+            exportTextData = text.trim();
+            listDiv.innerText = exportTextData;
+            exportBtn.style.display = "block";
+        }
+
+        // Historie laden
+        async function loadHistory() {
+            const res = await fetch(`${API_URL}/history`);
+            const data = await res.json();
+            const historyDiv = document.getElementById('history-list');
+            
+            if(data.length === 0) {
+                historyDiv.innerHTML = "Noch keine Einträge vorhanden.";
+                return;
+            }
+
+            historyDiv.innerHTML = data.map(row => {
+                const d = new Date(row.timestamp);
+                const dateString = d.toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'short' });
+                return `
+                    <div class="history-item">
+                        <div class="history-details">
+                            <strong>${dateString}</strong> - ${row.measure_type}<br>
+                            BZ: ${row.blood_sugar || '-'} | Insulin: ${row.insulin || '-'} IE 
+                            ${row.exported ? '✅' : '⏳'}
+                        </div>
+                        <div class="history-actions">
+                            <button class="btn-small btn-edit" onclick='startEdit(${JSON.stringify(row)})'>Bearbeiten</button>
+                            <button class="btn-small btn-delete" onclick='deleteEntry(${row.id})'>Löschen</button>
+                        </div>
+                    </div>
+                `;
+            }).join('');
+        }
+
+        // Formular absenden (Neu oder Update)
+        document.getElementById('trackerForm').addEventListener('submit', async (e) => {
+            e.preventDefault();
+            
+            const localDate = new Date(document.getElementById('timestamp').value);
+            const utcTimestamp = localDate.toISOString().slice(0, 19).replace('T', ' ');
+
+            const payload = {
+                timestamp: utcTimestamp,
+                measure_type: document.getElementById('measure_type').value,
+                blood_sugar: document.getElementById('blood_sugar').value || null,
+                insulin: document.getElementById('insulin').value || null
+            };
+
+            if (editModeId) {
+                // Eintrag aktualisieren (PUT)
+                await fetch(`${API_URL}/measurements/${editModeId}`, {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                alert('Eintrag aktualisiert!');
+                cancelEdit(); // Beendet den Bearbeitungsmodus
+            } else {
+                // Neuen Eintrag erstellen (POST)
+                await fetch(`${API_URL}/measurements`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                alert('Gespeichert!');
+                document.getElementById('blood_sugar').value = ''; 
+            }
+
+            // Alle Listen aktualisieren
+            loadUnexported();
+            loadHistory();
+        });
+
+        // WhatsApp Export
+        async function exportToWhatsApp() {
+            const encodedText = encodeURIComponent(exportTextData);
+            window.open(`whatsapp://send?text=${encodedText}`);
+
+            await fetch(`${API_URL}/mark-exported`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ ids: unexportedIds })
+            });
+
+            setTimeout(() => { loadUnexported(); loadHistory(); }, 2000); 
+        }
+
+        // --- NEU: Bearbeiten & Löschen ---
+
+        function startEdit(row) {
+            editModeId = row.id;
+            document.getElementById('formTitle').innerText = "Eintrag bearbeiten";
+            document.getElementById('submitBtn').innerText = "Aktualisieren";
+            document.getElementById('cancelEditBtn').style.display = "block";
+
+            // Datum für das Input-Feld formatieren
+            const d = new Date(row.timestamp);
+            d.setMinutes(d.getMinutes() - d.getTimezoneOffset());
+            document.getElementById('timestamp').value = d.toISOString().slice(0, 16);
+
+            document.getElementById('measure_type').value = row.measure_type;
+            document.getElementById('blood_sugar').value = row.blood_sugar || '';
+            document.getElementById('insulin').value = row.insulin || '';
+
+            // Automatisch nach oben scrollen
+            document.getElementById('formCard').scrollIntoView({ behavior: 'smooth' });
+        }
+
+        function cancelEdit() {
+            editModeId = null;
+            document.getElementById('formTitle').innerText = "Neuer Eintrag";
+            document.getElementById('submitBtn').innerText = "Speichern";
+            document.getElementById('cancelEditBtn').style.display = "none";
+            document.getElementById('blood_sugar').value = ''; 
+            setDefaults();
+            loadLastInsulin();
+        }
+
+        async function deleteEntry(id) {
+            if (!confirm("Diesen Eintrag wirklich löschen?")) return;
+
+            await fetch(`${API_URL}/measurements/${id}`, { method: 'DELETE' });
+            loadUnexported();
+            loadHistory();
+        }
+
+        // Init beim ersten Laden
+        setDefaults();
+        loadLastInsulin();
+        loadUnexported();
+        loadHistory();
+    </script>
+</body>
+</html>
